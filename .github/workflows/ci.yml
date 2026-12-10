@@ -13,12 +13,12 @@
 name: Smoke Test
 
 on:
-  push:
-    branches:
-      - 10.1.x
-  pull_request:
-    branches:
-      - 10.1.x
+  workflow_dispatch:
+    inputs:
+      test-filter:
+        description: 'Fully-qualified test class to run instead of the smoke profile (empty = smoke profile)'
+        required: false
+        default: ''
 
 permissions:
   contents: read
@@ -37,6 +37,7 @@ jobs:
         os: [ ubuntu-latest ]
     name: JDK${{ matrix.java }} ${{ matrix.os }}
     runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
     steps:
     - name: Git Checkout
       uses: actions/checkout@v4
@@ -45,12 +46,81 @@ jobs:
       with:
         java-version: ${{ matrix.java }}
         distribution: zulu
+        # Ant build: no pom.xml to key a maven/gradle cache on; ~/tomcat-build-libs is cached below
+        cache: ''
+    - name: Cache build dependencies
+      uses: actions/cache@v4
+      with:
+        path: ~/tomcat-build-libs
+        key: tomcat-build-libs-${{ runner.os }}-${{ hashFiles('build.properties.default') }}
+    # The [OpenSSL] (JNI) test variants assume Tomcat Native >= 2.0.16 is loadable
+    # (AprLifecycleListener TCN_REQUIRED_*); no distro package ships it, so build it.
+    - name: Cache Tomcat Native
+      id: tcnative-cache
+      uses: actions/cache@v4
+      with:
+        path: ~/tcnative
+        key: tcnative-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('build.properties.default') }}
+    - name: Build Tomcat Native
+      if: steps.tcnative-cache.outputs.cache-hit != 'true'
+      run: |
+        sudo apt-get update && sudo apt-get install -y libapr1-dev libssl-dev
+        ver=$(sed -n 's/^tomcat-native\.version=//p' build.properties.default)
+        sha=$(sed -n 's/^tomcat-native\.src\.checksum\.value=//p' build.properties.default)
+        curl -fsSLo /tmp/tcnative.tar.gz "https://archive.apache.org/dist/tomcat/tomcat-connectors/native/${ver}/source/tomcat-native-${ver}-src.tar.gz"
+        echo "${sha}  /tmp/tcnative.tar.gz" | sha512sum -c -
+        tar -xzf /tmp/tcnative.tar.gz -C /tmp
+        cd /tmp/tomcat-native-${ver}-src/native
+        ./configure --with-apr=/usr/bin/apr-1-config --with-ssl=/usr --with-java-home="$JAVA_HOME" --prefix="$HOME/tcnative"
+        make -j"$(nproc)" && make install
+    - name: Expose Tomcat Native to the tests
+      run: |
+        dpkg -s libapr1t64 >/dev/null 2>&1 || dpkg -s libapr1 >/dev/null 2>&1 || { sudo apt-get update && sudo apt-get install -y libapr1t64; }
+        ls -l "$HOME/tcnative/lib"
+        echo "LD_LIBRARY_PATH=$HOME/tcnative/lib" >> "$GITHUB_ENV"
     - name: Build
       run: |
-        ant -noinput echoproperties deploy embed test-nio test-status
+        if [ -n "${{ inputs.test-filter }}" ]; then
+          ant -noinput echoproperties deploy embed test-nio test-status -Dtest.entry=${{ inputs.test-filter }}
+        else
+          ant -noinput echoproperties deploy embed test-nio test-status
+        fi
       env:
         ANT_OPTS: -Dtest.openssl.exists=false -Dtest.excludePerformance=true -Dtest.profile=smoke
 
+    - name: Test report
+      if: ${{ !cancelled() }}
+      run: |
+        python3 - <<'PY'
+        import glob, re
+        tot = {'run': 0, 'fail': 0, 'err': 0, 'skip': 0}
+        skips = []
+        for f in sorted(glob.glob('output/build/logs/TEST-*.txt')):
+            txt = open(f, encoding='utf-8', errors='replace').read()
+            m = re.search(r'Tests run: (\d+), Failures: (\d+), Errors: (\d+), Skipped: (\d+)', txt)
+            if m:
+                for k, v in zip(('run', 'fail', 'err', 'skip'), m.groups()):
+                    tot[k] += int(v)
+            for t in re.finditer(r'Testcase: (\S+) took [^\n]*\n\s*SKIPPED\n?([^\n]*)', txt):
+                skips.append((f.split('TEST-')[1].rsplit('.', 2)[0] + '.' + t.group(1), t.group(2).strip() or 'no message (JUnit assumption/@Ignore)'))
+        print('Skipped tests:')
+        for name, why in skips:
+            print(f'  SKIPPED {name}: {why}')
+        passed = tot['run'] - tot['fail'] - tot['err'] - tot['skip']
+        print(f"TOTAL: Tests run: {tot['run']}, Passed: {passed}, Failures: {tot['fail']}, Errors: {tot['err']}, Skipped: {tot['skip']}")
+        PY
+    - name: Stage embed jar
+      run: |
+        ver=$(sed -n 's/^version\.major=//p' build.properties.default).$(sed -n 's/^version\.minor=//p' build.properties.default).$(sed -n 's/^version\.build=//p' build.properties.default)
+        mkdir -p seal-dist
+        cp output/embed/tomcat-embed-core.jar seal-dist/tomcat-embed-core-${ver}.jar
+        ls -l seal-dist
+    - name: Upload embed jar
+      uses: actions/upload-artifact@v4
+      with:
+        name: tomcat-embed-core
+        path: seal-dist/tomcat-embed-core-*.jar
+        if-no-files-found: error
     - name: Upload logs
       if: ${{ !cancelled() }}
       uses: actions/upload-artifact@v4
